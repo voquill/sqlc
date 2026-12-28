@@ -8,13 +8,16 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 
+	"github.com/sqlc-dev/sqlc/internal/config"
 	"github.com/sqlc-dev/sqlc/internal/migrations"
 	"github.com/sqlc-dev/sqlc/internal/multierr"
 	"github.com/sqlc-dev/sqlc/internal/opts"
 	"github.com/sqlc-dev/sqlc/internal/rpc"
 	"github.com/sqlc-dev/sqlc/internal/source"
 	"github.com/sqlc-dev/sqlc/internal/sql/ast"
+	"github.com/sqlc-dev/sqlc/internal/sql/catalog"
 	"github.com/sqlc-dev/sqlc/internal/sql/sqlerr"
 	"github.com/sqlc-dev/sqlc/internal/sql/sqlpath"
 )
@@ -26,7 +29,42 @@ type Parser interface {
 	IsReservedKeyword(string) bool
 }
 
+type sharedCatalog struct {
+	once    sync.Once
+	catalog *catalog.Catalog
+	schema  []string
+	err     error
+}
+
+type sharedCatalogKey struct {
+	engine           config.Engine
+	schemas          string
+	databaseOnlyMode bool
+}
+
+var sharedCatalogs sync.Map
+
+// parseCatalog builds the catalog once per distinct schema list and shares it
+// between the packages of a run. The catalog is read-only after it is built.
 func (c *Compiler) parseCatalog(schemas []string) error {
+	key := sharedCatalogKey{
+		engine:           c.conf.Engine,
+		schemas:          strings.Join(schemas, "\x00"),
+		databaseOnlyMode: c.databaseOnlyMode,
+	}
+	entry, _ := sharedCatalogs.LoadOrStore(key, &sharedCatalog{})
+	shared := entry.(*sharedCatalog)
+	shared.once.Do(func() {
+		shared.err = c.buildCatalog(schemas)
+		shared.catalog = c.catalog
+		shared.schema = c.schema
+	})
+	c.catalog = shared.catalog
+	c.schema = shared.schema
+	return shared.err
+}
+
+func (c *Compiler) buildCatalog(schemas []string) error {
 	files, err := sqlpath.Glob(schemas)
 	if err != nil {
 		return err
